@@ -1866,6 +1866,8 @@ tty_generic_ioctl(struct tty *tp, u_long cmd, void *data, int fflag,
 		return (tty_drop_ctty(tp, td->td_proc));
 	case TIOCSCTTY: {
 		struct proc *p = td->td_proc;
+		struct session *sess;
+		struct vnode *stealvp = NULL;
 
 		/* XXX: This looks awful. */
 		tty_unlock(tp);
@@ -1903,8 +1905,33 @@ tty_generic_ioctl(struct tty *tp, u_long cmd, void *data, int fflag,
 			 * TTYs of which the session leader has been
 			 * killed or the TTY revoked.
 			 */
-			sx_xunlock(&proctree_lock);
-			return (EPERM);
+			if (p->p_session->s_ttyp == NULL &&
+			    (uintptr_t)data != 0 &&
+			    tp->t_session != NULL &&
+			    priv_check(td, PRIV_TTY_CONSOLE) == 0) {
+				/*
+				 * Linux TIOCSCTTY steal semantics (the
+				 * Linuxulator passes the nonzero argument
+				 * through): a privileged session leader
+				 * without a controlling TTY takes the TTY
+				 * away from the session holding it.  The
+				 * vnode reference is released after
+				 * unlocking, like tty_drop_ctty() does.
+				 */
+				sess = tp->t_session;
+				SESS_LOCK(sess);
+				stealvp = sess->s_ttyvp;
+				sess->s_ttyp = NULL;
+				sess->s_ttyvp = NULL;
+				sess->s_ttydp = NULL;
+				SESS_UNLOCK(sess);
+				tp->t_session = NULL;
+				tp->t_pgrp = NULL;
+				tp->t_sessioncnt--;
+			} else {
+				sx_xunlock(&proctree_lock);
+				return (EPERM);
+			}
 		}
 
 		/* Connect the session to the TTY. */
@@ -1919,6 +1946,8 @@ tty_generic_ioctl(struct tty *tp, u_long cmd, void *data, int fflag,
 		PROC_UNLOCK(p);
 
 		sx_xunlock(&proctree_lock);
+		if (stealvp != NULL)
+			devfs_ctty_unref(stealvp);
 		return (0);
 	}
 	case TIOCSPGRP: {
