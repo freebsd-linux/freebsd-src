@@ -927,7 +927,12 @@ linprocfs_get_tty_nr(struct proc *p)
 		return (-1);
 
 	sp = p->p_pgrp->pg_session;
-	if (sp == NULL)
+	/*
+	 * P_CONTROLT outlives the controlling terminal: a process forked
+	 * while its session had one keeps the flag after the session loses
+	 * it (TIOCNOTTY clears only the session leader's).
+	 */
+	if (sp == NULL || sp->s_ttyp == NULL)
 		return (-1);
 
 	ttyname = devtoname(sp->s_ttyp->t_dev);
