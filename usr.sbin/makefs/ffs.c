@@ -959,6 +959,35 @@ ffs_populate_dir(const char *dir, fsnode *root, fsinfo_t *fsopts)
 }
 
 
+/*
+ * The last block of a directory is allocated in fragments, and the part of
+ * the fragment beyond the directory's size is zero.  The kernel assumes
+ * that the whole allocated block of a directory is a valid directory from
+ * the moment it is allocated -- ufs_direnter() fills it in when it
+ * allocates a block -- and from then on lets a directory grow inside that
+ * block without ordering the block before the inode (sys/ufs/ufs/
+ * ufs_lookup.c: "future growth within the block does not have to ensure
+ * that the block is written before the inode").  With a zero tail the
+ * first growth needs no allocation, so nothing writes the block before the
+ * inode's new size: a crash before the syncer gets to the block leaves a
+ * directory that claims zero-filled blocks, fsck -p stops with DIRECTORY
+ * CORRUPTED, and the boot ends in single-user mode.  So the tail is made
+ * what the kernel writes there: empty entries, one per directory block.
+ */
+static void
+ffs_pad_dir(struct m_buf *bp, off_t used, int needswap)
+{
+	struct direct	*de;
+	off_t		off;
+
+	assert((used & (DIRBLKSIZ - 1)) == 0);
+	for (off = used; off + DIRBLKSIZ <= bp->b_bcount; off += DIRBLKSIZ) {
+		de = (struct direct *)(bp->b_data + off);
+		(void)memset(de, 0, DIRBLKSIZ);
+		de->d_reclen = ufs_rw16(DIRBLKSIZ, needswap);
+	}
+}
+
 static void
 ffs_write_file(union dinode *din, uint32_t ino, void *buf, fsinfo_t *fsopts)
 {
@@ -1054,6 +1083,8 @@ ffs_write_file(union dinode *din, uint32_t ino, void *buf, fsinfo_t *fsopts)
 			      inode_type(DIP(din, mode) & S_IFMT),
 			    (long long)offset, (long long)chunk);
 		memcpy(bp->b_data, p, chunk);
+		if (S_ISDIR(DIP(din, mode)))
+			ffs_pad_dir(bp, chunk, fsopts->needswap);
 		errno = bwrite(bp);
 		if (errno != 0)
 			goto bad_ffs_write_file;
